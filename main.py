@@ -1,365 +1,312 @@
 import argparse
 import ctypes as C
+from ctypes import wintypes as W
+from datetime import datetime, timezone
 import json
 import logging
-import subprocess
+from pathlib import Path
+from queue import SimpleQueue
 import sys
-import threading
+from threading import Event, Thread
 import time
 import winreg
-from ctypes import wintypes as W
-from pathlib import Path
 
-import dispatch
 import feedback
 import overrides
-from foreground import process_name
-from hook import Hook, REHOOK, RECORDING_ENDED
-from router import TYPELESS, WETYPE
-from winapi import (P, U, bind, close, create_event, foreground_window, kernel, post,
-                    set_event, wait)
+from store import week_start
+from winapi import (HOOKPROC, P, U, SIZE, bind, close, create_event, dispatch_message,
+                    get_message, install, kernel, module, next_hook, post, set_event,
+                    thread_id, unhook, user, wait)
 
 ROOT = Path(__file__).resolve().parent
-RECORDS = ROOT / "overrides.json"
-NAME = r"Local\PersonalDualVoiceRouter_v1"
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-mutex = bind(kernel, "CreateMutexW", P, P, W.BOOL, W.LPCWSTR)
-open_event = bind(kernel, "OpenEventW", P, U, W.BOOL, W.LPCWSTR)
-open_mutex = bind(kernel, "OpenMutexW", P, U, W.BOOL, W.LPCWSTR)
-release_mutex = bind(kernel, "ReleaseMutex", W.BOOL, P)
-WMI = """
-$ErrorActionPreference = 'Stop'
-$w = New-Object System.Management.ManagementEventWatcher
-$w.Query = New-Object System.Management.WqlEventQuery("SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName='Typeless.exe'")
-try {
-  try {
-    $w.Start()
-  } catch [System.Management.ManagementException] {
-    'fallback'
-    # Ordinary users can enumerate matching PIDs without a trace subscription.
-    $previous = @(Get-Process -Name Typeless -ErrorAction SilentlyContinue | ForEach-Object Id)
-    if ($previous.Count) { 'running' } else { 'ready' }
-    while ($true) {
-      Start-Sleep -Seconds 5
-      $current = @(Get-Process -Name Typeless -ErrorAction SilentlyContinue | ForEach-Object Id)
-      foreach ($processId in $current) {
-        if ($previous -notcontains $processId) { 'started'; break }
-      }
-      $previous = $current
-    }
-  }
-  if (Get-Process -Name Typeless -ErrorAction SilentlyContinue) { 'running' } else { 'ready' }
-  while ($true) { $null = $w.WaitForNextEvent(); 'started' }
-} finally { $w.Dispose() }
-"""
 
 
-def microphone_active(engine):
-    folder = ("#tencent#wetype#" if engine == WETYPE else "#programs#typeless#")
-    base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged"
-    found = False
+def program_files():
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'Software\Microsoft\Windows\CurrentVersion',
+                        0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        return Path(winreg.QueryValueEx(key, 'ProgramFilesDir')[0])
+
+
+INSTALLED = program_files() / 'VoiceRelay'
+if ROOT.is_relative_to(INSTALLED) or (INSTALLED / 'engine-state.json').is_file():
+    DATA = INSTALLED
+else:
+    DATA = ROOT
+STATE = DATA / 'engine-state.json'
+NAME = r'Local\PersonalDualVoiceRouter_v1'
+RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
+RUN_VALUE = 'PersonalDualVoiceRouter'
+READY = NAME + '_ready_three_hooks'
+TYPELESS = 'Typeless'
+CHATTERFLY = 'Chatterfly'
+MIC = r'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged'
+open_event = bind(kernel, 'OpenEventW', P, U, W.BOOL, W.LPCWSTR)
+mutex = bind(kernel, 'CreateMutexW', P, P, W.BOOL, W.LPCWSTR)
+open_mutex = bind(kernel, 'OpenMutexW', P, U, W.BOOL, W.LPCWSTR)
+release_mutex = bind(kernel, 'ReleaseMutex', W.BOOL, P)
+key_state = bind(user, 'GetAsyncKeyState', C.c_short, C.c_int)
+set_timer = bind(user, 'SetTimer', SIZE, P, SIZE, U, P)
+kill_timer = bind(user, 'KillTimer', W.BOOL, P, SIZE)
+is_admin = bind(C.WinDLL('shell32'), 'IsUserAnAdmin', W.BOOL)
+
+
+def routing_week(now=None):
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return week_start(now).date().isoformat()
+
+
+def load_engine(path, week):
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as root:
-            for i in range(winreg.QueryInfoKey(root)[0]):
-                name = winreg.EnumKey(root, i)
-                if folder not in name.lower():
-                    continue
-                with winreg.OpenKey(root, name) as key:
-                    started = winreg.QueryValueEx(key, "LastUsedTimeStart")[0]
-                    stopped = winreg.QueryValueEx(key, "LastUsedTimeStop")[0]
-                    if started > stopped:
-                        return True
-                    found = True
-    except OSError:
-        return None
-    return False if found else None
+        state = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (FileNotFoundError, ValueError):
+        return TYPELESS
+    if isinstance(state, dict) and state.get('week') == week and state.get('engine') in (TYPELESS, CHATTERFLY):
+        return state['engine']
+    return TYPELESS
+
+
+class Key(C.Structure):
+    _fields_ = [('vk', U), ('scan', U), ('flags', U), ('time', U), ('extra', SIZE)]
 
 
 class Service:
-    def __init__(self, cfg, stop_handle):
-        self.cfg = cfg
+    def __init__(self, stop_handle, ready, paths):
+        from engine_gate import EngineGate
+
         self.stop_handle = stop_handle
-        self.hook = Hook(overrides.read(RECORDS))
-        self.stop = threading.Event()
-        self.maintenance = threading.Condition()
-        self.restart_at = None
-        self.wetype = False
-        self.monitor_job = None
-        self.monitor = None
-        self.workers = []
-        self.record_check = threading.Event()
+        self.stop = Event()
+        self.week = routing_week()
+        self.engine = load_engine(STATE, self.week)
+        self.gate = EngineGate(self.engine, paths, ready)
+        self.feedback = SimpleQueue()
+        self.minus_down = False
+        self.minus_taken = False
+        self.callback = HOOKPROC(self.keyboard)
+        component = paths[CHATTERFLY].parent.parent / 'Components' / 'voice_input'
+        self.mics = {
+            TYPELESS: [paths[TYPELESS]],
+            CHATTERFLY: [paths[CHATTERFLY], *component.glob('*/voiceinput.exe')],
+        }
 
-    def worker(self, fn):
-        def guarded():
+    def recording(self):
+        for path in self.mics[self.engine]:
+            name = str(path).replace('\\', '#')
             try:
-                fn()
-            except Exception:
-                logging.error("worker_failed_%s", fn.__name__)
-                set_event(self.stop_handle)
-        thread = threading.Thread(target=guarded, daemon=True)
-        self.workers.append(thread)
-        thread.start()
-
-    def update_mode(self):
-        with self.maintenance:
-            mode = self.hook.engine(foreground_window()) == WETYPE
-            if mode != self.wetype:
-                self.wetype = mode
-                if mode and self.hook.ready.is_set():
-                    post(self.hook.tid, REHOOK, 0, 0)
-                self.maintenance.notify()
-
-    def actions(self):
-        hook = self.hook
-        while True:
-            action, value = hook.actions.get()
-            if action == "stop":
-                return
-            if action == "focus":
-                if value == foreground_window():
-                    name = process_name(value)
-                    hook.remember_focus(value, name)
-                    self.update_mode()
-            elif action == "dispatch":
-                generation, recording = value
-                if not dispatch.toggle(self.cfg["shadow_keys"], hook.physical):
-                    if recording:
-                        post(hook.tid, RECORDING_ENDED, generation, 0)
-                    logging.error("dispatch_failed")
-                    feedback.play("denied")
-                else:
-                    logging.info("wetype_hotkey_sent")
-            elif action == "check_recording":
-                self.record_check.set()
-            elif action == "flip":
-                records = hook.records.copy()
-                name = process_name(value)
-                if name:
-                    tone = WETYPE if records.get(name, TYPELESS) == TYPELESS else TYPELESS
-                    records[name] = tone
-                else:
-                    feedback.play("denied")
-                    continue
-                try:
-                    overrides.save(RECORDS, records)
-                except OSError:
-                    logging.error("override_write_failed")
-                    feedback.play("denied")
-                    continue
-                hook.records = records
-                if value == foreground_window():
-                    hook.remember_focus(value, name)
-                self.update_mode()
-                feedback.play(tone)
-                logging.info("override_%s_%s %s", action, tone, name)
-
-    def check_microphone(self):
-        hook = self.hook
-        while not self.stop.is_set():
-            self.record_check.wait()
-            self.record_check.clear()
-            generation, engine = hook.generation, hook.recording
-            if not engine or self.stop.is_set():
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, f'{MIC}\\{name}') as entry:
+                    start = winreg.QueryValueEx(entry, 'LastUsedTimeStart')[0]
+                    end = winreg.QueryValueEx(entry, 'LastUsedTimeStop')[0]
+                    if start > end:
+                        return True
+            except OSError:
                 continue
-            deadline = time.monotonic() + 1.5
-            observed = False
-            while hook.generation == generation and not self.stop.wait(0.25):
-                active = microphone_active(engine)
-                if active is None:
-                    break
-                if active:
-                    if not observed:
-                        logging.info("microphone_started %s", engine)
-                    observed = True
-                elif observed or time.monotonic() >= deadline:
-                    post(hook.tid, RECORDING_ENDED, generation, 0)
-                    logging.info("microphone_closed" if observed else "microphone_start_unconfirmed")
-                    break
+        return False
 
-    def wmi(self):
-        for line in self.monitor.stdout:
-            if line.strip() == "started":
-                with self.maintenance:
-                    self.restart_at = time.monotonic() + 2
-                    self.maintenance.notify()
-        if not self.stop.is_set():
-            raise RuntimeError("WMI stopped")
-
-    def maintain(self):
-        self.hook.ready.wait()
-        if self.stop.is_set():
+    def select(self, engine, week, origin, started=None):
+        if not self.gate.select(engine, require_ready=(origin == 'manual')):
+            self.feedback.put(('denied', None, None))
             return
-        logging.info("router_ready")
-        if sys.stdout:
-            print("调度器已就绪。在目标窗口按右 Ctrl + 小键盘减号切换，听到确认音后按右 Alt。", flush=True)
-        probe_at = refresh_at = None
-        while not self.stop.is_set():
-            with self.maintenance:
-                now = time.monotonic()
-                if self.wetype:
-                    if probe_at is None:
-                        probe_at, refresh_at = now + 30, now + 300
-                else:
-                    probe_at = refresh_at = None
-                deadlines = [t for t in (probe_at, refresh_at, self.restart_at) if t is not None]
-                if not deadlines or min(deadlines) > now:
-                    self.maintenance.wait(min(deadlines) - now if deadlines else None)
-                    continue
-                refresh = False
-                if self.restart_at is not None and now >= self.restart_at:
-                    self.restart_at = None
-                    refresh = True
-                if refresh_at is not None and now >= refresh_at:
-                    refresh_at = now + 300
-                    refresh = True
-                probe = probe_at is not None and now >= probe_at
-                if probe:
-                    probe_at = now + 30
-            missed = False
-            if probe:
-                self.hook.probe.clear()
-                dispatch.batch([(0x87, True)], dispatch.PROBE)
-                missed = not self.hook.probe.wait(0.3)
-            if refresh or missed:
-                post(self.hook.tid, REHOOK, int(missed), 0)
+        elapsed = None if started is None else (time.perf_counter_ns() - started) / 1_000_000
+        self.engine = engine
+        self.week = week
+        self.feedback.put((origin, {'engine': engine, 'week': week}, elapsed))
 
-    def shutdown_wait(self):
-        wait(self.stop_handle, 0xffffffff)
-        self.hook.ready.wait()
-        self.hook.stop()
+    def weekly_reset(self):
+        week = routing_week()
+        if week > self.week and not self.recording():
+            self.select(TYPELESS, week, 'weekly')
+
+    def keyboard(self, code, message, address):
+        if code == 0:
+            key = Key.from_address(address)
+            if key.vk == 0x6D and not key.flags & 0x10:
+                down = message in (0x100, 0x104)
+                if down and not self.minus_down:
+                    started = time.perf_counter_ns()
+                    self.minus_down = True
+                    self.minus_taken = bool(key_state(0xA3) & 0x8000) and not any(
+                        key_state(k) & 0x8000 for k in (0xA0, 0xA1))
+                    if self.minus_taken:
+                        self.weekly_reset()
+                        if key_state(0xA5) & 0x8000 or self.recording():
+                            self.feedback.put(('denied', None, None))
+                        else:
+                            engine = CHATTERFLY if self.engine == TYPELESS else TYPELESS
+                            self.select(engine, self.week, 'manual', started)
+                taken = self.minus_taken
+                if not down:
+                    self.minus_down = self.minus_taken = False
+                if taken:
+                    return 1
+        return next_hook(None, code, message, address)
+
+    def report(self):
+        while job := self.feedback.get():
+            origin, state, elapsed = job
+            if not state:
+                feedback.play('denied')
+                continue
+            try:
+                overrides.save(STATE, state)
+            except OSError:
+                logging.exception('engine_preference_save_failed')
+            logging.info('engine_selected %s %s switch_ms=%s', state['engine'], origin,
+                         f'{elapsed:.3f}' if elapsed is not None else '-')
+            feedback.play('TYPELESS' if state['engine'] == TYPELESS else 'CHATTERFLY')
 
     def run(self):
+        tid = thread_id()
+        # Create the thread message queue before waiting for shutdown on another thread.
+        timer = set_timer(None, 0, 125, None)
+        if not timer:
+            self.gate.close()
+            raise C.WinError(C.get_last_error())
+        hook = install(13, self.callback, module(None), 0)
+        if not hook:
+            kill_timer(None, timer)
+            self.gate.close()
+            raise C.WinError(C.get_last_error())
+
+        def shutdown():
+            wait(self.stop_handle, 0xFFFFFFFF)
+            post(tid, 0x12, 0, 0)
+
+        workers = [
+            Thread(target=self.gate.monitor, args=(self.stop,), name='engine connections'),
+            Thread(target=self.report, name='engine preference'),
+            Thread(target=shutdown, name='shutdown'),
+        ]
+        for worker in workers:
+            worker.start()
         try:
-            self.monitor = subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WMI],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW)
-            # A hard exit must also close the WMI subscriber process.
-            self.monitor_job = bind(kernel, "CreateJobObjectW", P, P, W.LPCWSTR)(None, None)
-            limits = C.create_string_buffer(144)  # x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-            U.from_buffer(limits, 16).value = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            configure = bind(kernel, "SetInformationJobObject", W.BOOL, P, C.c_int, P, U)
-            assign = bind(kernel, "AssignProcessToJobObject", W.BOOL, P, P)
-            if (not self.monitor_job or not configure(self.monitor_job, 9, limits, len(limits))
-                    or not assign(self.monitor_job, int(self.monitor._handle))):
-                raise C.WinError(C.get_last_error())
-            status = self.monitor.stdout.readline().strip()
-            if status == "fallback":
-                logging.info("typeless_pid_monitor")
-                status = self.monitor.stdout.readline().strip()
-            if status not in ("running", "ready"):
-                logging.error("wmi_subscription_failed")
-                raise RuntimeError("WMI 启动监听失败，请检查本用户的 WMI 事件订阅权限。")
-            self.worker(self.wmi)
-            if status == "running" and wait(self.stop_handle, 1000) == 0:
-                return
-            self.worker(self.actions)
-            self.worker(self.check_microphone)
-            self.worker(self.maintain)
-            self.worker(self.shutdown_wait)
-            self.hook.run()
+            logging.info('router_ready engine=%s week=%s', self.engine, self.week)
+            msg = W.MSG()
+            while True:
+                received = get_message(C.byref(msg), None, 0, 0)
+                if received == -1:
+                    raise C.WinError(C.get_last_error())
+                if received == 0:
+                    break
+                if msg.message == 0x113:
+                    self.weekly_reset()
+                else:
+                    dispatch_message(C.byref(msg))
         finally:
+            unhook(hook)
+            kill_timer(None, timer)
             self.stop.set()
-            self.record_check.set()
             set_event(self.stop_handle)
-            if self.monitor:
-                self.monitor.terminate()
-                self.monitor.wait()
-            if self.monitor_job:
-                close(self.monitor_job)
-            self.hook.actions.put(("stop", None))
-            self.hook.ready.set()
-            with self.maintenance:
-                self.maintenance.notify_all()
-            for thread in self.workers:
-                thread.join(2)
+            self.feedback.put(None)
+            for worker in workers:
+                worker.join()
 
 
-def uninstall():
-    handle = open_event(2, False, NAME + "_stop")
-    if handle:
-        owner = open_mutex(0x100000, False, NAME)
+def stop_running():
+    handle = open_event(2, False, NAME + '_stop')
+    if not handle:
+        if C.get_last_error() == 5:
+            raise PermissionError('管理员运行的 VoiceRelay 需要由管理员账户停止。')
+        return
+    owner = open_mutex(0x100000, False, NAME)
+    try:
+        set_event(handle)
+        if owner:
+            result = wait(owner, 15000)
+            if result not in (0, 128):
+                raise RuntimeError('等待 VoiceRelay 退出超时')
+            release_mutex(owner)
+    finally:
+        if owner:
+            close(owner)
+        close(handle)
+
+
+def remove_old_startup():
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         try:
-            set_event(handle)
-            if owner and wait(owner, 15000) == 258:
-                raise RuntimeError("等待调度器退出超时")
-        finally:
-            if owner:
-                close(owner)
-            close(handle)
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-        try:
-            winreg.DeleteValue(key, "PersonalDualVoiceRouter")
+            winreg.DeleteValue(key, RUN_VALUE)
         except FileNotFoundError:
             pass
-    print("已停用。程序目录内保留配置与记忆。")
+
+
+def engines_ready():
+    handle = open_event(0x100000, False, READY)
+    if not handle:
+        return False
+    try:
+        return wait(handle, 0) == 0
+    finally:
+        close(handle)
+
+
+def load_paths():
+    return {name: Path(path) for name, path in json.loads(
+        (ROOT / 'config.json').read_text(encoding='utf-8-sig')).items()}
 
 
 def main():
     parser = argparse.ArgumentParser()
-    group = parser.add_mutually_exclusive_group()
-    for option in ("status", "uninstall", "install"):
-        group.add_argument("--" + option, action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    for option in ('status', 'stop', 'uninstall', 'replace', 'warm-engines'):
+        modes.add_argument('--' + option, action='store_true')
     args = parser.parse_args()
-    if args.uninstall:
-        uninstall()
-        return
-    if args.install:
-        cmd = subprocess.list2cmdline([str(Path(sys.executable).with_name("pythonw.exe")), str(ROOT / "main.py")])
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            winreg.SetValueEx(key, "PersonalDualVoiceRouter", 0, winreg.REG_SZ, cmd)
-        child = subprocess.Popen(cmd, close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        for _ in range(150):
-            handle = open_event(2, False, NAME + "_stop")
-            if handle:
-                close(handle)
-                break
-            if child.poll() is not None:
-                raise RuntimeError("后台启动失败，请检查 logs/router.log")
-            time.sleep(.1)
-        else:
-            raise RuntimeError("后台启动超时")
-        print("已启动调度器并设置当前用户登录自启。")
+
+    if args.stop or args.uninstall:
+        stop_running()
+        if args.uninstall:
+            remove_old_startup()
+        print('VoiceRelay 已退出。')
         return
     if args.status:
         instance = open_mutex(0x100000, False, NAME)
-        print("调度器", "正在运行" if instance else "未运行")
+        print('VoiceRelay 正在运行' if instance else 'VoiceRelay 未运行')
         if instance:
             close(instance)
-        print(json.dumps(overrides.read(RECORDS), ensure_ascii=False, indent=2))
-        print("切换键：右 Ctrl + 小键盘减号")
+            print('双引擎已就绪' if engines_ready() else '正在连接语音引擎')
+        print('本周默认引擎', load_engine(STATE, routing_week()))
         return
-    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
-    if cfg["shadow_keys"] not in ([162, 160, 123], [162, 164, 123]):
-        parser.error("请检查 config.json 中的微信语音键")
+    if args.warm_engines:
+        from engine_gate import warm_engines
+
+        if is_admin():
+            parser.error('请用普通权限启动语音引擎。')
+        warm_engines(load_paths())
+        return
+    if args.replace:
+        if not is_admin():
+            parser.error('请在管理员 PowerShell 中启动 VoiceRelay。')
+        stop_running()
+    paths = load_paths()
     instance = mutex(None, True, NAME)
     if not instance:
         raise C.WinError(C.get_last_error())
     if C.get_last_error() == 183:
         close(instance)
-        print("调度器已运行。")
+        print('VoiceRelay 已运行。')
         return
-    stop_handle = create_event(None, True, False, NAME + "_stop")
+    stop_handle = create_event(None, True, False, NAME + '_stop')
+    ready = create_event(None, True, False, READY)
     try:
-        if not stop_handle:
+        if not stop_handle or not ready:
             raise C.WinError(C.get_last_error())
-        (ROOT / "logs").mkdir(exist_ok=True)
-        logging.basicConfig(filename=ROOT / "logs/router.log", format="%(asctime)s %(message)s", level=logging.INFO)
-        # Console control events must wake the native message pump.
+        (DATA / 'logs').mkdir(exist_ok=True)
+        logging.basicConfig(filename=DATA / 'logs/router.log', encoding='utf-8',
+                            format='%(asctime)s %(message)s', level=logging.INFO)
         handler_type = C.WINFUNCTYPE(W.BOOL, U)
-        handler = handler_type(lambda event: bool(set_event(stop_handle)))
-        control = bind(kernel, "SetConsoleCtrlHandler", W.BOOL, handler_type, W.BOOL)
+        handler = handler_type(lambda _event: bool(set_event(stop_handle)))
+        control = bind(kernel, 'SetConsoleCtrlHandler', W.BOOL, handler_type, W.BOOL)
         control(handler, True)
         try:
-            Service(cfg, stop_handle).run()
+            Service(stop_handle, ready, paths).run()
         finally:
             control(handler, False)
     finally:
+        if ready:
+            close(ready)
         if stop_handle:
             close(stop_handle)
         release_mutex(instance)
         close(instance)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

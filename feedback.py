@@ -1,8 +1,7 @@
 import logging
 import winsound
 
-TONES = {"TYPELESS": (1200, 80), "WETYPE": (600, 80), "denied": (300, 150),
-         "exhausted": (300, 150), "restored": (900, 120), "warning": (850, 80)}
+TONES = {"TYPELESS": (1200, 80), "CHATTERFLY": (600, 80), "denied": (300, 150)}
 
 
 def play(event):

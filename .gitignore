@@ -7,3 +7,6 @@ __pycache__/
 *.db-*
 .env
 .env.*
+/.venv/
+/engine-state.json
+/config.json

@@ -8,7 +8,6 @@ U = W.DWORD
 SIZE = C.c_size_t
 SIGN = C.c_ssize_t
 HOOKPROC = C.WINFUNCTYPE(SIGN, C.c_int, SIZE, SIGN)
-EVENTPROC = C.WINFUNCTYPE(None, P, U, P, W.LONG, W.LONG, U, U)
 
 
 def bind(lib, name, result, *args):
@@ -27,8 +26,6 @@ post = bind(user, "PostThreadMessageW", W.BOOL, U, U, SIZE, SIGN)
 thread_id = bind(kernel, "GetCurrentThreadId", U)
 get_message = bind(user, "GetMessageW", W.BOOL, C.POINTER(W.MSG), P, U, U)
 dispatch_message = bind(user, "DispatchMessageW", SIGN, C.POINTER(W.MSG))
-foreground_window = bind(user, "GetForegroundWindow", P)
-pid_of = bind(user, "GetWindowThreadProcessId", U, P, C.POINTER(U))
 wait = bind(kernel, "WaitForSingleObject", U, P, U)
 set_event = bind(kernel, "SetEvent", W.BOOL, P)
 create_event = bind(kernel, "CreateEventW", P, P, W.BOOL, W.BOOL, W.LPCWSTR)
