@@ -113,7 +113,11 @@ def apply():
         current = scheduler('/Query', '/TN', TASK, '/XML', check=False)
         if not current.returncode:
             previous = runtime / 'previous-task.xml'
-            previous.write_bytes(current.stdout)
+            # schtasks can emit OEM bytes despite declaring UTF-16 in the XML.
+            raw = current.stdout
+            if raw.startswith(b'<?xml') and b'UTF-16' in raw[:80]:
+                raw = raw.decode('oem').encode('utf-16')
+            previous.write_bytes(raw)
             command = ET.parse(previous).findtext(f'.//{{{TASK_NS}}}Exec/{{{TASK_NS}}}Command')
             if not command or not Path(command).resolve().is_relative_to(releases):
                 raise RuntimeError('An unrelated Windows task is already named VoiceRelay.')
@@ -130,10 +134,14 @@ def apply():
             save(state, {'engine': engine, 'week': week})
         try:
             scheduler('/Create', '/TN', TASK, '/XML', str(definition), '/F')
-            scheduler('/Run', '/TN', TASK)
-            deadline = time.monotonic() + 30
-            while not main.engines_ready() and time.monotonic() < deadline:
-                time.sleep(.15)
+            # IgnoreNew can drop the first Run while the old process is exiting.
+            for _ in range(3):
+                scheduler('/Run', '/TN', TASK)
+                deadline = time.monotonic() + 10
+                while not main.engines_ready() and time.monotonic() < deadline:
+                    time.sleep(.15)
+                if main.engines_ready():
+                    break
             if not main.engines_ready():
                 raise RuntimeError('VoiceRelay task did not connect to all three listeners.')
 

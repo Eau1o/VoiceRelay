@@ -76,11 +76,9 @@ class Service:
         self.stop_handle = stop_handle
         self.stop = Event()
         self.week = routing_week()
-        self.engine = load_engine(STATE, self.week)
-        self.gate = EngineGate(self.engine, paths, ready)
+        self.gate = EngineGate(load_engine(STATE, self.week), paths, ready)
         self.feedback = SimpleQueue()
-        self.minus_down = False
-        self.minus_taken = False
+        self.minus_taken = None  # None = released, False = pass through, True = consumed
         self.callback = HOOKPROC(self.keyboard)
         component = paths[CHATTERFLY].parent.parent / 'Components' / 'voice_input'
         self.mics = {
@@ -89,7 +87,7 @@ class Service:
         }
 
     def recording(self):
-        for path in self.mics[self.engine]:
+        for path in self.mics[self.gate.engine]:
             name = str(path).replace('\\', '#')
             try:
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, f'{MIC}\\{name}') as entry:
@@ -103,10 +101,9 @@ class Service:
 
     def select(self, engine, week, origin, started=None):
         if not self.gate.select(engine, require_ready=(origin == 'manual')):
-            self.feedback.put(('denied', None, None))
+            self.feedback.put(('not_ready', None, None))
             return
         elapsed = None if started is None else (time.perf_counter_ns() - started) / 1_000_000
-        self.engine = engine
         self.week = week
         self.feedback.put((origin, {'engine': engine, 'week': week}, elapsed))
 
@@ -116,33 +113,35 @@ class Service:
             self.select(TYPELESS, week, 'weekly')
 
     def keyboard(self, code, message, address):
-        if code == 0:
-            key = Key.from_address(address)
-            if key.vk == 0x6D and not key.flags & 0x10:
-                down = message in (0x100, 0x104)
-                if down and not self.minus_down:
-                    started = time.perf_counter_ns()
-                    self.minus_down = True
-                    self.minus_taken = bool(key_state(0xA3) & 0x8000) and not any(
-                        key_state(k) & 0x8000 for k in (0xA0, 0xA1))
-                    if self.minus_taken:
-                        self.weekly_reset()
-                        if key_state(0xA5) & 0x8000 or self.recording():
-                            self.feedback.put(('denied', None, None))
-                        else:
-                            engine = CHATTERFLY if self.engine == TYPELESS else TYPELESS
-                            self.select(engine, self.week, 'manual', started)
-                taken = self.minus_taken
-                if not down:
-                    self.minus_down = self.minus_taken = False
-                if taken:
-                    return 1
+        if code != 0:
+            return next_hook(None, code, message, address)
+        key = Key.from_address(address)
+        if key.vk != 0x6D or key.flags & 0x10:
+            return next_hook(None, code, message, address)
+        if message in (0x100, 0x104):
+            if self.minus_taken is None:
+                started = time.perf_counter_ns()
+                self.minus_taken = bool(key_state(0xA3) & 0x8000) and not any(
+                    key_state(k) & 0x8000 for k in (0xA0, 0xA1))
+                if self.minus_taken:
+                    self.weekly_reset()
+                    if key_state(0xA5) & 0x8000 or self.recording():
+                        self.feedback.put(('recording_or_alt', None, None))
+                    else:
+                        engine = CHATTERFLY if self.gate.engine == TYPELESS else TYPELESS
+                        self.select(engine, self.week, 'manual', started)
+            taken = self.minus_taken
+        else:
+            taken, self.minus_taken = self.minus_taken, None
+        if taken:
+            return 1
         return next_hook(None, code, message, address)
 
     def report(self):
         while job := self.feedback.get():
             origin, state, elapsed = job
             if not state:
+                logging.warning('switch_denied %s', origin)
                 feedback.play('denied')
                 continue
             try:
@@ -151,7 +150,7 @@ class Service:
                 logging.exception('engine_preference_save_failed')
             logging.info('engine_selected %s %s switch_ms=%s', state['engine'], origin,
                          f'{elapsed:.3f}' if elapsed is not None else '-')
-            feedback.play('TYPELESS' if state['engine'] == TYPELESS else 'CHATTERFLY')
+            feedback.play(state['engine'].upper())
 
     def run(self):
         tid = thread_id()
@@ -178,7 +177,7 @@ class Service:
         for worker in workers:
             worker.start()
         try:
-            logging.info('router_ready engine=%s week=%s', self.engine, self.week)
+            logging.info('router_ready engine=%s week=%s', self.gate.engine, self.week)
             msg = W.MSG()
             while True:
                 received = get_message(C.byref(msg), None, 0, 0)

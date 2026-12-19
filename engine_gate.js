@@ -1,5 +1,24 @@
 let target, replacement, originalSlot, viewSlot, guard, engineId, unmap, acquire, release, nativeSymbols;
 
+// x64: lea rdx, callback; mov ecx, WH_KEYBOARD_LL; call [import]; mov [handle], rax.
+function typelessHook(module) {
+    const slots = module.enumerateImports().filter(i =>
+        /^SetWindowsHookEx[AW]$/.test(i.name) && i.module.toLowerCase() === "user32.dll");
+    const pattern = "48 8d 15 ?? ?? ?? ?? b9 0d 00 00 00 ff 15 ?? ?? ?? ?? 48 89 05 ?? ?? ?? ??";
+    const matches = module.enumerateRanges("r-x").flatMap(r =>
+        Memory.scanSync(r.base, r.size, pattern)).filter(({address}) =>
+        slots.some(i => i.slot && i.slot.equals(address.add(18).add(address.add(14).readS32()))));
+    if (matches.length !== 1) throw new Error("Cannot identify unique Typeless keyboard hook");
+    const start = matches[0].address;
+    const callback = start.add(7).add(start.add(3).readS32());
+    const handle = start.add(25).add(start.add(21).readS32());
+    const inside = (address, protection) => module.enumerateRanges(protection).some(r =>
+        address.compare(r.base) >= 0 && address.add(8).compare(r.base.add(r.size)) <= 0);
+    if (!inside(callback, "r-x") || !inside(handle, "rw-"))
+        throw new Error("Unexpected Typeless hook layout");
+    return [callback, handle];
+}
+
 rpc.exports = {
     configure(moduleName, modulePath, rva, mappingName, engine) {
         const module = Process.getModuleByName(moduleName);
@@ -12,8 +31,9 @@ rpc.exports = {
         // The Windows hook must exist before VoiceRelay can hand keys to it.
         const ownerOffset = voiceHelper ? 0x906684 : 0x132a6a8;
         const owner = engine === 2 ? module.base.add(ownerOffset).readPointer() : module.base;
-        const handleOffset = engine === 2 ? 8 : 0x583a0;
-        if (owner.isNull() || owner.add(handleOffset).readPointer().isNull()) {
+        const [callback, handleSlot] = rva === null ? typelessHook(module) :
+            [module.base.add(rva), owner.add(engine === 2 ? 8 : 0x583a0)];
+        if (owner.isNull() || handleSlot.readPointer().isNull()) {
             throw new Error("Keyboard hook is still starting");
         }
 
@@ -83,7 +103,6 @@ rpc.exports = {
                 return next_hook((void *)0, code, message, key);
             }
         `, nativeSymbols);
-        const callback = module.base.add(rva);
         const entry = voiceHelper ? replacement["_on_key@12"] : replacement.on_key;
         originalSlot.writePointer(Interceptor.replaceFast(callback, entry));
         target = callback;

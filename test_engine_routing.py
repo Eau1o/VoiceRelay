@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from main import CHATTERFLY, TYPELESS, Service, load_engine, main, routing_week
+import ctypes
+from threading import Lock
+from engine_gate import EngineGate, TARGETS, hook_offset
+from main import Key, CHATTERFLY, TYPELESS, Service, load_engine, main, routing_week
 from overrides import save
 
 
@@ -31,14 +34,13 @@ class RoutingTests(unittest.TestCase):
 
     def test_weekly_reset_waits_for_idle_and_does_not_repeat(self):
         service = Service.__new__(Service)
-        service.engine = CHATTERFLY
         service.week = '2026-11-30'
-        service.gate = Mock()
+        service.gate = Mock(engine=CHATTERFLY)
         service.feedback = SimpleQueue()
         service.recording = Mock(side_effect=[True, False])
         with patch('main.routing_week', return_value='2026-12-07'):
             service.weekly_reset()
-            self.assertEqual(service.engine, CHATTERFLY)
+            service.gate.select.assert_not_called()
             service.weekly_reset()
             service.weekly_reset()
         service.gate.select.assert_called_once_with(TYPELESS, require_ready=False)
@@ -51,3 +53,58 @@ class RoutingTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     main()
                 stop.assert_not_called()
+
+
+class SwitchTests(unittest.TestCase):
+    def setUp(self):
+        self.gate = gate = EngineGate.__new__(EngineGate)
+        gate.lock = Lock()
+        gate.links = dict.fromkeys(TARGETS)
+        gate.selection = ctypes.c_uint32(2)
+        gate.engine = CHATTERFLY
+        self.service = service = Service.__new__(Service)
+        service.gate = gate
+        service.feedback = SimpleQueue()
+        service.week = routing_week()
+        service.minus_taken = None
+        service.recording = Mock(return_value=False)
+
+    def press(self, held=(0xA3,)):
+        key = Key(0x6D)
+        with patch('main.key_state', side_effect=lambda k: 0x8000 if k in held else 0):
+            for msg in (0x100, 0x100, 0x101):
+                self.assertEqual(self.service.keyboard(0, msg, ctypes.addressof(key)), 1)
+
+    def test_toggle_both_ways_once_per_press(self):
+        for engine, value in [(TYPELESS, 1), (CHATTERFLY, 2)]:
+            self.press()
+            self.assertEqual((self.gate.engine, self.gate.selection.value), (engine, value))
+            self.assertEqual(self.service.feedback.get_nowait()[1]['engine'], engine)
+            self.assertTrue(self.service.feedback.empty())
+
+    def test_unavailable_then_reconnected(self):
+        del self.gate.links[TYPELESS]
+        self.gate.selection.value = 0
+        self.press()
+        self.assertEqual(self.service.feedback.get_nowait()[0], 'not_ready')
+        self.assertEqual((self.gate.engine, self.gate.selection.value), (CHATTERFLY, 0))
+        self.gate.links[TYPELESS] = Mock()
+        self.press()
+        self.assertEqual(self.gate.selection.value, 1)
+
+    def test_recording_and_alt_block_switch(self):
+        self.press((0xA3, 0xA5))
+        self.service.recording.return_value = True
+        self.press()
+        for _ in range(2):
+            self.assertEqual(self.service.feedback.get_nowait()[0], 'recording_or_alt')
+        self.assertEqual(self.gate.selection.value, 2)
+
+    def test_only_trusted_typeless_updates_use_discovery(self):
+        with patch('engine_gate.signed_update', return_value=False) as signed:
+            with self.assertRaises(ValueError):
+                hook_offset(TYPELESS, Path(__file__))
+            signed.return_value = True
+            self.assertIsNone(hook_offset(TYPELESS, Path(__file__)))
+            with self.assertRaises(ValueError):
+                hook_offset(CHATTERFLY, Path(__file__))

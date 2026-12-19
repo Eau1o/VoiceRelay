@@ -1,6 +1,7 @@
 import ctypes as C
 from ctypes import wintypes as W
 from hashlib import file_digest
+from functools import lru_cache
 import logging
 import mmap
 import os
@@ -89,6 +90,33 @@ def warm_engines(paths):
                              creationflags=subprocess.CREATE_NO_WINDOW)
 
 
+def hook_offset(target, path):
+    _, _, offset, expected = TARGETS[target]
+    with path.open('rb') as file:
+        digest = file_digest(file, 'sha256').hexdigest()
+    if digest == expected:
+        return offset
+    if target == TYPELESS and signed_update(path, digest):
+        return None  # Resolve both addresses in the running module.
+    raise ValueError(f'不支持此版本的键盘模块 {path}')
+
+
+@lru_cache(maxsize=8)
+def signed_update(path, digest):
+    # Cache by file contents so retries don't start PowerShell every second.
+    # Only use runtime discovery for signed updates from the known publisher.
+    shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    result = subprocess.run(
+        [str(shell), '-NoProfile', '-NonInteractive', '-Command',
+         '$s = Get-AuthenticodeSignature -LiteralPath $env:VOICERELAY_DLL; '
+         "if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Thumbprint -eq "
+         "'6B4324D7CB886633FCC45E6A3572B238E9E73C43') { exit 0 }; exit 1"],
+        env={**os.environ, 'PSModulePath': str(shell.parent / 'Modules'),
+             'VOICERELAY_DLL': str(path)}, timeout=15,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    return result.returncode == 0
+
+
 class EngineGate:
     def __init__(self, engine, paths, ready):
         self.engine = engine
@@ -133,7 +161,7 @@ class EngineGate:
             return
         processes = running_processes()
         for target in missing:
-            name, module, rva, expected = TARGETS[target]
+            name, module, *_ = TARGETS[target]
             app = self.paths[target]
             existing = False
             candidates = []
@@ -166,10 +194,7 @@ class EngineGate:
                     continue
                 identity = (target, pid, path)
                 try:
-                    with path.open('rb') as file:
-                        if file_digest(file, 'sha256').hexdigest() != expected:
-                            raise ValueError(f'不支持此版本的键盘模块 {path}')
-                    self.attach(target, pid, module, path, rva)
+                    self.attach(target, pid, module, path, hook_offset(target, path))
                 except Exception as error:
                     if identity not in reported:
                         logging.warning('engine_unavailable %s %s', target, error)
@@ -219,7 +244,10 @@ class EngineGate:
         reported = set()
         try:
             while not stop.is_set():
-                self.refresh(reported)
+                try:
+                    self.refresh(reported)
+                except OSError:
+                    logging.exception('engine_refresh_failed')
                 stop.wait(1)
         finally:
             self.close()
